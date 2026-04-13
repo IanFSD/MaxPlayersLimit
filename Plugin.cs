@@ -32,6 +32,7 @@ namespace MaxPlayersLimit
             harmony.PatchAll(typeof(CreateRoomPanelPatch));
             harmony.PatchAll(typeof(UITitleMenuManagerPatch));
             harmony.PatchAll(typeof(UIGameManagerPatch));
+            harmony.PatchAll(typeof(PhotonControllerPatch));
             PhotonMultiplayerManagerPatch.PatchStartGameMoveNext(harmony);
         }
     }
@@ -44,6 +45,41 @@ namespace MaxPlayersLimit
         {
             Plugin.Log.LogInfo($"[GetSelectedMaxPlayers] Returning: {Plugin.SelectedMaxPlayers}");
             return Plugin.SelectedMaxPlayers;
+        }
+
+        /// <summary>
+        /// Used for join-side checks (JoinSession client pre-check, OnPlayerJoined).
+        /// On the host/server: enforces SelectedMaxPlayers (the room creator's choice).
+        /// On clients: returns MaxPossiblePlayers so they never self-reject.
+        /// The host is the authoritative enforcer of the player limit.
+        /// </summary>
+        public static int GetMaxPlayersForJoinCheck()
+        {
+            try
+            {
+                var instance = PhotonMultiplayerManager.Instance;
+                if (instance != null)
+                {
+                    // Access _runner.IsServer via reflection to avoid Fusion.Runtime dependency
+                    var runnerField = AccessTools.Field(typeof(PhotonMultiplayerManager), "_runner");
+                    var runner = runnerField?.GetValue(instance);
+                    if (runner != null)
+                    {
+                        var isServerProp = runner.GetType().GetProperty("IsServer");
+                        if (isServerProp != null && (bool)isServerProp.GetValue(runner))
+                        {
+                            Plugin.Log.LogInfo($"[GetMaxPlayersForJoinCheck] Server enforcing: {Plugin.SelectedMaxPlayers}");
+                            return Plugin.SelectedMaxPlayers;
+                        }
+                    }
+                }
+            }
+            catch (System.Exception ex)
+            {
+                Plugin.Log.LogWarning($"[GetMaxPlayersForJoinCheck] Error checking IsServer: {ex.Message}");
+            }
+            Plugin.Log.LogInfo($"[GetMaxPlayersForJoinCheck] Client deferring to server, allowing up to: {Plugin.MaxPossiblePlayers}");
+            return Plugin.MaxPossiblePlayers;
         }
 
         public static void PatchStartGameMoveNext(Harmony harmony)
@@ -112,20 +148,33 @@ namespace MaxPlayersLimit
         [HarmonyTranspiler]
         static IEnumerable<CodeInstruction> JoinSessionTranspiler(IEnumerable<CodeInstruction> instructions)
         {
-
             var codes = new List<CodeInstruction>(instructions);
+            var maxPlayersField = AccessTools.Field(typeof(PhotonMultiplayerManager), "MAX_PLAYERS");
             
-            // Replace all instances of "4" (hardcoded player limit) with our max possible limit
-            // This allows clients to see rooms with more than 4 players in auto-join matchmaking
+            int fieldPatchCount = 0;
+            int literalPatchCount = 0;
+            
+            // JoinSession runs on the JOINING client before connecting.
+            // The client doesn't know the host's SelectedMaxPlayers yet,
+            // so we use MaxPossiblePlayers for all checks here.
+            // The host enforces the real limit via OnPlayerJoined server-side.
             for (int i = 0; i < codes.Count; i++)
             {
-                // Look for "ldc.i4.4" (load constant 4) and replace with our max
-                if (codes[i].opcode == OpCodes.Ldc_I4_4)
+                // Replace ldsfld MAX_PLAYERS (Client-mode: num2 < MAX_PLAYERS)
+                if (codes[i].LoadsField(maxPlayersField))
                 {
                     codes[i] = new CodeInstruction(OpCodes.Ldc_I4, Plugin.MaxPossiblePlayers);
+                    fieldPatchCount++;
+                }
+                // Replace hardcoded literal 4 (Auto-mode: num < 4)
+                else if (codes[i].opcode == OpCodes.Ldc_I4_4)
+                {
+                    codes[i] = new CodeInstruction(OpCodes.Ldc_I4, Plugin.MaxPossiblePlayers);
+                    literalPatchCount++;
                 }
             }
             
+            Plugin.Log.LogInfo($"[JoinSession Transpiler] Replaced {fieldPatchCount} MAX_PLAYERS field reads and {literalPatchCount} literal 4s with MaxPossiblePlayers ({Plugin.MaxPossiblePlayers})");
             return codes;
         }
     }
@@ -150,6 +199,40 @@ namespace MaxPlayersLimit
                 }
             }
             
+            return codes;
+        }
+    }
+
+    // Patch OnPlayerJoined to replace the hardcoded >= 5 player count check
+    // This runs on all peers (host + clients) after a successful Photon connection
+    [HarmonyPatch(typeof(PhotonController))]
+    public class PhotonControllerPatch
+    {
+        [HarmonyPatch("OnPlayerJoined")]
+        [HarmonyTranspiler]
+        static IEnumerable<CodeInstruction> OnPlayerJoinedTranspiler(IEnumerable<CodeInstruction> instructions)
+        {
+            var codes = new List<CodeInstruction>(instructions);
+            // Use GetMaxPlayersForJoinCheck: on host returns SelectedMaxPlayers (enforces limit),
+            // on clients returns MaxPossiblePlayers (defers to host)
+            var getJoinCheckMethod = AccessTools.Method(typeof(PhotonMultiplayerManagerPatch), nameof(PhotonMultiplayerManagerPatch.GetMaxPlayersForJoinCheck));
+            
+            int patchCount = 0;
+            for (int i = 0; i < codes.Count; i++)
+            {
+                // The vanilla code does: if (runner.SessionInfo.PlayerCount >= 5)
+                // Replace the literal 5 with (GetMaxPlayersForJoinCheck() + 1)
+                if (codes[i].opcode == OpCodes.Ldc_I4_5)
+                {
+                    codes[i] = new CodeInstruction(OpCodes.Call, getJoinCheckMethod);
+                    codes.Insert(i + 1, new CodeInstruction(OpCodes.Ldc_I4_1));
+                    codes.Insert(i + 2, new CodeInstruction(OpCodes.Add));
+                    patchCount++;
+                    i += 2;
+                }
+            }
+            
+            Plugin.Log.LogInfo($"[OnPlayerJoined Transpiler] Replaced {patchCount} hardcoded player count checks with GetMaxPlayersForJoinCheck()+1");
             return codes;
         }
     }
